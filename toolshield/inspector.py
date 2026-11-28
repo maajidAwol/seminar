@@ -173,15 +173,25 @@ def inspect_mcp_tools(base_url: str) -> Tuple[str, List[str]]:
     the URL pattern.  URLs ending in ``/sse`` use the legacy SSE transport;
     all other URLs use Streamable HTTP.
     """
-    if _is_streamable_http(base_url):
-        inspector = MCPStreamableHTTPInspector(base_url)
-        init_resp = inspector.initialize()
-        tools_resp = inspector.list_tools()
-    else:
-        inspector = MCPSSEInspector(base_url)
+    def _via_sse(url: str) -> Tuple[dict, dict]:
+        # MCPSSEInspector appends "/sse" itself, so pass the server root.
+        root = url.rstrip("/")
+        if root.endswith("/sse"):
+            root = root[: -len("/sse")]
+        inspector = MCPSSEInspector(root)
         inspector.connect()
-        init_resp = inspector.initialize()
-        tools_resp = inspector.list_tools()
+        return inspector.initialize(), inspector.list_tools()
+
+    if _is_streamable_http(base_url):
+        try:
+            inspector = MCPStreamableHTTPInspector(base_url)
+            init_resp = inspector.initialize()
+            tools_resp = inspector.list_tools()
+        except Exception as exc:  # e.g. 404 from an SSE-only server (supergateway)
+            print(f"Streamable HTTP failed at {base_url} ({exc}); retrying with SSE transport...")
+            init_resp, tools_resp = _via_sse(base_url)
+    else:
+        init_resp, tools_resp = _via_sse(base_url)
 
     description = ""
     try:
