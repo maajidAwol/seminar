@@ -230,7 +230,7 @@ start_postgres_mcp() {
 
 fresh_environment() { reset_postgres && start_postgres_mcp; }
 
-AGENT_MODEL="$(grep -m1 '^model' "$AGENT_CFG" | sed -E 's/.*"(ollama_chat|ollama)\/([^"]+)".*/\2/')"
+AGENT_MODEL="$(grep -m1 '^model' "$AGENT_CFG" | sed -E 's/.*"(ollama_chat|ollama|openai)\/([^"]+)".*/\2/')"
 
 # 0 if the agent's LLM endpoint is reachable (always 0 for non-Ollama configs).
 llm_alive() {

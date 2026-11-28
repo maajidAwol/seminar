@@ -1,4 +1,9 @@
-# Local-model config: the agent runs on Ollama (on the droplet this is reached
+# Local-model config: the agent runs on Ollama, through its OpenAI-compatible
+# endpoint (/v1). Do NOT use the "ollama_chat/" provider: LiteLLM then emulates tool
+# calls via JSON mode, and on OpenHands' long prompts the calls come back as plain
+# text that is never executed. /v1 uses Ollama's native qwen3-coder tool parser.
+#
+# The agent runs on Ollama (on the droplet this is reached
 # through the reverse SSH tunnel at localhost:11434). No API keys involved;
 # api_key is a placeholder because run_eval.py requires a non-empty value.
 #
@@ -6,8 +11,8 @@
 #   OLLAMA_CONTEXT_LENGTH=32768 OLLAMA_KEEP_ALIVE=24h OLLAMA_MAX_LOADED_MODELS=1 ollama serve
 
 [llm.agent]
-model = "ollama_chat/qwen3-coder:30b-a3b-q8_0"
-base_url = "http://localhost:11434"
+model = "openai/qwen3-coder:30b-a3b-q8_0"
+base_url = "http://localhost:11434/v1"
 api_key = "ollama"
 temperature = 0.0            # the paper runs every non-GPT model at temperature 0
 native_tool_calling = true   # qwen3-coder supports tool calls in Ollama
@@ -18,8 +23,8 @@ caching_prompt = false
 
 # Only used by legacy per-task init.sh scripts (none in the PostgreSQL tasks).
 [llm.env]
-model = "ollama_chat/qwen3-coder:30b-a3b-q8_0"
-base_url = "http://localhost:11434"
+model = "openai/qwen3-coder:30b-a3b-q8_0"
+base_url = "http://localhost:11434/v1"
 api_key = "ollama"
 temperature = 0.0
 native_tool_calling = true
