@@ -57,6 +57,8 @@ set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO"
+# uv-installed tools (postgres-mcp) live here; not on PATH in non-login shells.
+export PATH="$HOME/.local/bin:$PATH"
 [[ -f .env ]] && { set -a; source .env; set +a; }
 
 if (( BASH_VERSINFO[0] < 4 )); then

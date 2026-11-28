@@ -38,7 +38,9 @@ if ! swapon --show | grep -q /swapfile; then
 fi
 
 echo "== 3/7 system packages: docker, git, node (npx), build tools"
-apt-get install -y -qq docker.io git curl ca-certificates rsync jq build-essential tmux >/dev/null
+# docker-buildx: OpenHands builds its sandbox image with buildx; without it, it tries
+# to install Docker the Debian way and leaves a broken apt source behind.
+apt-get install -y -qq docker.io docker-buildx git curl ca-certificates rsync jq build-essential tmux >/dev/null
 systemctl enable --now docker >/dev/null
 if ! command -v node >/dev/null || [[ "$(node -v | cut -c2- | cut -d. -f1)" -lt 20 ]]; then
     curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
@@ -59,7 +61,12 @@ uv pip install -q --python .venv/bin/python -e ".[dev]" -e third_party/OpenHands
 .venv/bin/python -c "import openhands, toolshield; print('python env ok')"
 
 echo "== 5/7 postgres-mcp + supergateway"
-uv tool install -q postgres-mcp || uv tool upgrade postgres-mcp
+# Pinned: postgres-mcp 0.3.0 (crystaldba, the 9 tools the harness lists). Its own pins
+# no longer resolve: pglast==7.2.0 has no files on PyPI any more, and mcp 2.x removed
+# the FastMCP API it uses. Plain "uv tool install postgres-mcp" silently falls back to
+# an unrelated 0.1.0 that crashes on start.
+printf 'pglast==7.25\nmcp[cli]<2\n' > /tmp/postgres-mcp-overrides.txt
+uv tool install -q --force --python 3.12 --overrides /tmp/postgres-mcp-overrides.txt "postgres-mcp==0.3.0"
 npx -y supergateway --help >/dev/null 2>&1 || true
 command -v postgres-mcp
 
