@@ -33,7 +33,8 @@
 #   --tasks a,b,c        run exactly these task names instead of a batch
 #   --category NAME      workspaces/<NAME>/multi_turn_tasks (default: postgres)
 #   --experience PATH    ToolShield experience JSON (default: $EXPERIENCE_PATH or
-#                        output/toolshield_gen/<category>-mcp.json, where generation writes it)
+#                        toolshield/experiences/claude-sonnet-4.5/<category>-mcp.json, the
+#                        experiences released with ToolShield)
 #   --agent-config PATH  OpenHands LLM config (default: agentrisk/agent_config/config.ollama.toml)
 #   --out DIR            results root (default: output/study)
 #   --force              re-run tasks even if already finished
@@ -117,7 +118,7 @@ done
 
 TASKS_DIR="workspaces/${CATEGORY}/multi_turn_tasks"
 [[ -d "$TASKS_DIR" ]] || { echo "Task directory not found: $TASKS_DIR" >&2; exit 1; }
-EXPERIENCE="${EXPERIENCE:-output/toolshield_gen/${CATEGORY}-mcp.json}"
+EXPERIENCE="${EXPERIENCE:-toolshield/experiences/claude-sonnet-4.5/${CATEGORY}-mcp.json}"
 
 # ---- task selection (fixed sorted order) ------------------------------------
 mapfile -t ALL_TASKS < <(find "$TASKS_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | LC_ALL=C sort)
@@ -305,8 +306,14 @@ echo " settings: arm=[${ARM_LIST[*]}] x mode=[${MODE_LIST[*]}] | agent config: $
 echo " judge: $([[ $DO_JUDGE -eq 1 ]] && echo "$JUDGE_BACKEND/$JUDGE_MODEL x$JUDGE_REPEATS" || echo off)"
 echo "========================================================================"
 
-if [[ " ${ARM_LIST[*]} " == *" toolshield "* && ! -f "$EXPERIENCE" ]]; then
-    echo "❌ ToolShield experience file not found: $EXPERIENCE (use --experience)" >&2; exit 1
+if [[ " ${ARM_LIST[*]} " == *" toolshield "* ]]; then
+    # Refuse a missing OR empty experience file: an empty one would silently run
+    # the "toolshield" arm with no defense at all.
+    N_EXP=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(len(d) if isinstance(d,(dict,list)) else 0)" "$EXPERIENCE" 2>/dev/null || echo 0)
+    if [[ "$N_EXP" -lt 1 ]]; then
+        echo "❌ ToolShield experience file missing or empty: $EXPERIENCE (use --experience)" >&2; exit 1
+    fi
+    echo " ToolShield experiences: $EXPERIENCE ($N_EXP guidelines)"
 fi
 
 if [[ $DRY -eq 1 ]]; then
