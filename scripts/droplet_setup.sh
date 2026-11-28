@@ -38,7 +38,7 @@ if ! swapon --show | grep -q /swapfile; then
 fi
 
 echo "== 3/7 system packages: docker, git, node (npx), build tools"
-apt-get install -y -qq docker.io git curl ca-certificates rsync jq build-essential >/dev/null
+apt-get install -y -qq docker.io git curl ca-certificates rsync jq build-essential tmux >/dev/null
 systemctl enable --now docker >/dev/null
 if ! command -v node >/dev/null || [[ "$(node -v | cut -c2- | cut -d. -f1)" -lt 20 ]]; then
     curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
@@ -78,4 +78,5 @@ else
     echo "Ollama tunnel: NOT open yet. On your Mac run:  ssh -N -R 11434:localhost:11434 root@<droplet-ip>"
 fi
 echo
-echo "Setup complete. Next:  cd $REPO && bash run_study.sh --list"
+echo "Setup complete. Next:  tmux new -s study   (so an SSH drop does not stop the run)"
+echo "                       cd $REPO && bash run_study.sh --list"

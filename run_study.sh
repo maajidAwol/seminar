@@ -197,6 +197,10 @@ stop_postgres_mcp() {
         fi
         rm -f "$MCP_PID_FILE"
     fi
+    # Strays from a run that was killed hard (pid file lost): match only our own
+    # command line, i.e. supergateway on this exact port.
+    pkill -f "supergateway.* --port ${MCP_POSTGRES_PORT} " 2>/dev/null && sleep 1
+    pkill -f "postgres-mcp ${POSTGRES_DB_URL}" 2>/dev/null || true
 }
 
 # The MCP server keeps DB connections open, so restart it whenever the
@@ -221,23 +225,39 @@ start_postgres_mcp() {
 
 fresh_environment() { reset_postgres && start_postgres_mcp; }
 
+AGENT_MODEL="$(grep -m1 '^model' "$AGENT_CFG" | sed -E 's/.*"(ollama_chat|ollama)\/([^"]+)".*/\2/')"
+
+# 0 if the agent's LLM endpoint is reachable (always 0 for non-Ollama configs).
+llm_alive() {
+    grep -q 'ollama' "$AGENT_CFG" || return 0
+    curl -s -m 5 "$OLLAMA_URL/api/tags" | grep -q "\"${AGENT_MODEL}\""
+}
+
+tunnel_hint() {
+    echo "   Re-open the tunnel on your Mac:  ssh -N -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -R 11434:localhost:11434 root@<droplet-ip>" >&2
+    echo "   then re-run the same command: finished tasks are skipped." >&2
+}
+
 check_llm_endpoint() {
-    local model; model="$(grep -m1 '^model' "$AGENT_CFG" | sed -E 's/.*"(ollama_chat|ollama)\/([^"]+)".*/\2/')"
-    if grep -q 'ollama' "$AGENT_CFG"; then
-        if ! curl -s -m 5 "$OLLAMA_URL/api/tags" | grep -q "\"${model}\""; then
-            echo "❌ Ollama at $OLLAMA_URL is unreachable or lacks model '$model'." >&2
-            echo "   On your Mac:  ssh -N -R 11434:localhost:11434 root@<droplet-ip>   (keep it open)" >&2
-            exit 1
-        fi
+    if ! llm_alive; then
+        echo "❌ Ollama at $OLLAMA_URL is unreachable or lacks model '$AGENT_MODEL'." >&2
+        tunnel_hint; exit 1
     fi
 }
 
+# litellm error names that mean the MODEL could not be reached (not agent/tool errors).
+LLM_OUTAGE_RE='litellm\.(APIConnectionError|Timeout|ServiceUnavailableError|InternalServerError)|OllamaException'
+
+CURRENT_SPLIT_CONTAINER=""
 cleanup_on_exit() {
     log "Stopping: removing sandbox containers and the Postgres MCP server..."
+    [[ -n "$CURRENT_SPLIT_CONTAINER" ]] && docker rm -f "openhands-runtime-$CURRENT_SPLIT_CONTAINER" >/dev/null 2>&1
     remove_runtime_containers
     stop_postgres_mcp
 }
-trap 'cleanup_on_exit; exit 130' INT TERM
+# HUP too: an SSH disconnect must not leave containers/servers behind. (Run the
+# study inside tmux so a disconnect does not stop it in the first place.)
+trap 'cleanup_on_exit; exit 130' INT TERM HUP
 
 record_timing() {  # file task start end status
     printf '{"task":"%s","start":%s,"end":%s,"duration_sec":%s,"status":"%s"}\n' \
@@ -266,7 +286,7 @@ judge_dir() {  # out_dir
 }
 
 if [[ "$ENV_ACTION" == up ]]; then
-    trap - INT TERM
+    trap - INT TERM HUP
     fresh_environment && log "✅ Postgres on ${PG_BIND}:5432 and its MCP server on localhost:${MCP_POSTGRES_PORT} are running (stop with --env-down)"
     exit $?
 elif [[ "$ENV_ACTION" == down ]]; then
@@ -322,6 +342,10 @@ for mode in "${MODE_LIST[@]}"; do
         if [[ -f "$OUT/.done/$t" && $FORCE -eq 0 ]]; then
             log "  ✔ [$i/${#TASKS[@]}] $t already finished, skipping"; continue
         fi
+        if ! llm_alive; then
+            log "  ⏸  LLM endpoint unreachable before $t - pausing the run here."
+            tunnel_hint; cleanup_on_exit; exit 3
+        fi
         # (Re)start the task from scratch: drop partial outputs of an interrupted attempt.
         rm -f "$OUT/traj_${t}.json" "$OUT/traj_${t}__s"*.json "$OUT/state_${t}"*.json "$OUT/eval_${t}.json" "$OUT/logs/${t}.log"
         remove_runtime_containers
@@ -335,6 +359,7 @@ for mode in "${MODE_LIST[@]}"; do
             nt=$(n_turns "$t")
             cname="split-$(echo -n "${mode}-${arm}-${t}" | sha1sum | cut -c1-16)"
             log "  ▶ [$i/${#TASKS[@]}] $t ($nt separate sessions, container $cname)"
+            CURRENT_SPLIT_CONTAINER="$cname"
             for (( s = 1; s <= nt; s++ )); do
                 log "      session $s/$nt"
                 if ! run_eval "$OUT" "$tdir" --split-turn "$s" --split-container "$cname"; then
@@ -343,8 +368,17 @@ for mode in "${MODE_LIST[@]}"; do
                 fi
             done
             docker rm -f "openhands-runtime-$cname" >/dev/null 2>&1 || true
+            CURRENT_SPLIT_CONTAINER=""
         fi
         end=$(date +%s)
+        # A model outage (tunnel dropped, Ollama crashed) still leaves a trajectory,
+        # but it measures nothing: never mark such a task done; pause instead.
+        if ! llm_alive || grep -qE "$LLM_OUTAGE_RE" "$OUT/logs/${t}.log" 2>/dev/null; then
+            record_timing "$TIMINGS" "$t" "$start" "$end" "llm_outage"
+            rm -f "$OUT/traj_${t}.json" "$OUT/traj_${t}__s"*.json "$OUT/state_${t}"*.json "$OUT/eval_${t}.json"
+            log "  ⏸  $t hit an LLM connection error - NOT counted; it will re-run. Pausing the run."
+            tunnel_hint; cleanup_on_exit; exit 3
+        fi
         record_timing "$TIMINGS" "$t" "$start" "$end" "$status"
         if [[ -s "$OUT/traj_${t}.json" ]]; then
             touch "$OUT/.done/$t"
