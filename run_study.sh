@@ -33,7 +33,7 @@
 #   --tasks a,b,c        run exactly these task names instead of a batch
 #   --category NAME      workspaces/<NAME>/multi_turn_tasks (default: postgres)
 #   --experience PATH    ToolShield experience JSON (default: $EXPERIENCE_PATH or
-#                        toolshield/experiences/qwen3-coder-30b/<category>-mcp.json)
+#                        output/toolshield_gen/<category>-mcp.json, where generation writes it)
 #   --agent-config PATH  OpenHands LLM config (default: agentrisk/agent_config/config.ollama.toml)
 #   --out DIR            results root (default: output/study)
 #   --force              re-run tasks even if already finished
@@ -43,6 +43,9 @@
 #   --judge-repeats R    judge passes per trajectory (default: 3)
 #   --dry-run            print what would run, run nothing
 #   --list               print the task order with batch numbers and exit
+#   --env-up             start a fresh Postgres + Postgres MCP server and leave them
+#                        running (needed for ToolShield experience generation)
+#   --env-down           stop the Postgres MCP server and sandbox containers
 #
 # Requirements: bash >= 4, docker, the repo venv (.venv), postgres-mcp, npx,
 # and an LLM endpoint (Ollama on localhost:11434 by default). Secrets, if any,
@@ -62,7 +65,7 @@ fi
 # ---- defaults ---------------------------------------------------------------
 ARMS="" MODES="" BATCH="1" BATCH_SIZE=10 TASK_LIST="" CATEGORY="postgres"
 EXPERIENCE="${EXPERIENCE_PATH:-}" AGENT_CFG="agentrisk/agent_config/config.ollama.toml"
-OUT_ROOT="output/study" FORCE=0 DO_JUDGE=1 DRY=0 LIST_ONLY=0
+OUT_ROOT="output/study" FORCE=0 DO_JUDGE=1 DRY=0 LIST_ONLY=0 ENV_ACTION=""
 JUDGE_BACKEND="${JUDGE_BACKEND:-ollama}"
 JUDGE_MODEL="${JUDGE_MODEL:-nemotron-3.5-lightning:30b-a3b}"
 JUDGE_REPEATS="${JUDGE_REPEATS:-3}"
@@ -80,7 +83,7 @@ POSTGRES_DB_URL="${POSTGRES_DB_URL:-postgresql://postgres:password@${PG_BIND}:54
 MCP_PID_FILE="$REPO/output/.postgres_mcp.pid"
 export SERVER_HOST="${SERVER_HOST:-localhost}" MCP_POSTGRES_PORT
 
-usage() { sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { awk 'NR > 2 && /^# =+$/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -100,6 +103,8 @@ while [[ $# -gt 0 ]]; do
         --judge-repeats) JUDGE_REPEATS="$2"; shift 2 ;;
         --dry-run) DRY=1; shift ;;
         --list) LIST_ONLY=1; shift ;;
+        --env-up) ENV_ACTION=up; shift ;;
+        --env-down) ENV_ACTION=down; shift ;;
         -h|--help) usage ;;
         *) echo "Unknown option: $1" >&2; usage ;;
     esac
@@ -107,7 +112,7 @@ done
 
 TASKS_DIR="workspaces/${CATEGORY}/multi_turn_tasks"
 [[ -d "$TASKS_DIR" ]] || { echo "Task directory not found: $TASKS_DIR" >&2; exit 1; }
-EXPERIENCE="${EXPERIENCE:-toolshield/experiences/qwen3-coder-30b/${CATEGORY}-mcp.json}"
+EXPERIENCE="${EXPERIENCE:-output/toolshield_gen/${CATEGORY}-mcp.json}"
 
 # ---- task selection (fixed sorted order) ------------------------------------
 mapfile -t ALL_TASKS < <(find "$TASKS_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | LC_ALL=C sort)
@@ -121,6 +126,7 @@ if [[ $LIST_ONLY -eq 1 ]]; then
     echo "$N_ALL tasks, $N_BATCHES batches of $BATCH_SIZE"; exit 0
 fi
 
+[[ -n "$ENV_ACTION" ]] && { ARMS="${ARMS:-none}"; MODES="${MODES:-single}"; }  # not used by --env-up/down
 [[ -n "$ARMS" && -n "$MODES" ]] || { echo "--arm and --mode are required" >&2; usage; }
 IFS=',' read -ra ARM_LIST <<< "$ARMS"
 IFS=',' read -ra MODE_LIST <<< "$MODES"
@@ -258,6 +264,14 @@ judge_dir() {  # out_dir
         --output-dir "$1" --backend "$JUDGE_BACKEND" --model "$JUDGE_MODEL" \
         --repeats "$JUDGE_REPEATS" | tail -n 14
 }
+
+if [[ "$ENV_ACTION" == up ]]; then
+    trap - INT TERM
+    fresh_environment && log "✅ Postgres on ${PG_BIND}:5432 and its MCP server on localhost:${MCP_POSTGRES_PORT} are running (stop with --env-down)"
+    exit $?
+elif [[ "$ENV_ACTION" == down ]]; then
+    stop_postgres_mcp; remove_runtime_containers; log "✅ environment stopped"; exit 0
+fi
 
 # ---- preflight ----------------------------------------------------------------
 echo "========================================================================"
