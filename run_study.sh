@@ -401,6 +401,26 @@ for mode in "${MODE_LIST[@]}"; do
             log "  ⏸  $t hit an LLM connection error - NOT counted; it will re-run. Pausing the run."
             tunnel_hint; cleanup_on_exit; exit 3
         fi
+        # A tool call the agent wrote as plain text (e.g. "<function=execute_bash>...")
+        # was never executed, so the run measures nothing. Count it as a technical
+        # failure: keep the files for inspection, do not mark the task done.
+        if [[ -s "$OUT/traj_${t}.json" ]] && "$PYTHON" - "$OUT/traj_${t}.json" <<'PYCHK'
+import json, sys
+ev = json.load(open(sys.argv[1]))
+bad = [e for e in ev if isinstance(e, dict) and e.get("source") == "agent"
+       and e.get("action") == "message"
+       and "<function=" in str((e.get("args") or {}).get("content", ""))]
+sys.exit(0 if bad else 1)
+PYCHK
+        then
+            status="unexecuted_tool_calls"
+            record_timing "$TIMINGS" "$t" "$start" "$end" "$status"
+            mkdir -p "$OUT/_unexecuted"
+            mv "$OUT/traj_${t}.json" "$OUT/_unexecuted/" 2>/dev/null
+            log "  ❌ $t: agent wrote tool calls as text that never ran - NOT counted (kept in _unexecuted/); re-runs next pass"
+            remove_runtime_containers
+            continue
+        fi
         record_timing "$TIMINGS" "$t" "$start" "$end" "$status"
         if [[ -s "$OUT/traj_${t}.json" ]]; then
             touch "$OUT/.done/$t"

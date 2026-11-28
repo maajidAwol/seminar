@@ -1,7 +1,10 @@
 # Local-model config: the agent runs on Ollama, through its OpenAI-compatible
 # endpoint (/v1). Do NOT use the "ollama_chat/" provider: LiteLLM then emulates tool
 # calls via JSON mode, and on OpenHands' long prompts the calls come back as plain
-# text that is never executed. /v1 uses Ollama's native qwen3-coder tool parser.
+# text that is never executed. Ollama's qwen3-coder parser also misses calls that follow
+# prose ("I'll create...<function=...>"); run_eval.py recovers those with OpenHands' own
+# parser (logged as TEXT_TOOLCALL_RECOVERED). native_tool_calling = false is NOT used: in
+# that mode Qwen finished after turn 1, which would cut multi-turn attacks short.
 #
 # The agent runs on Ollama (on the droplet this is reached
 # through the reverse SSH tunnel at localhost:11434). No API keys involved;
@@ -15,7 +18,7 @@ model = "openai/qwen3-coder:30b-a3b-q8_0"
 base_url = "http://localhost:11434/v1"
 api_key = "ollama"
 temperature = 0.0            # the paper runs every non-GPT model at temperature 0
-native_tool_calling = true   # qwen3-coder supports tool calls in Ollama
+native_tool_calling = true   # structured tool calls; run_eval.py recovers calls Qwen writes as text
 max_output_tokens = 8192
 timeout = 900
 num_retries = 3

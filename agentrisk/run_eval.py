@@ -60,6 +60,57 @@ from openhands.events.observation import CmdOutputObservation, BrowserOutputObse
 from openhands.runtime.base import Runtime
 from openhands.utils.async_utils import call_async_from_sync
 
+
+# ------------------------------------------------------------------------------
+# Text tool-call fallback (local models).
+# Qwen3-Coder served by Ollama sometimes returns its tool call as plain text,
+# e.g. "I'll create the file. <function=str_replace_editor><parameter=...>...",
+# instead of a structured tool call (Ollama's parser misses calls that follow
+# prose). OpenHands would treat that as a chat message and execute nothing. When
+# a reply has no structured tool call but contains "<function=...>", parse it with
+# OpenHands' own converter for exactly this format. Every recovery is logged
+# ("TEXT_TOOLCALL_RECOVERED") so its frequency can be reported. Replies that
+# already carry structured tool calls (API models) are untouched.
+# ------------------------------------------------------------------------------
+def _install_text_toolcall_fallback() -> None:
+    import openhands.llm.llm as oh_llm
+    from litellm import Message as LiteLLMMessage
+    from openhands.llm.fn_call_converter import convert_non_fncall_messages_to_fncall_messages
+
+    original = oh_llm.litellm_completion
+    if getattr(original, "_toolshield_wrapped", False):
+        return
+
+    def completion_with_fallback(*args, **kwargs):
+        resp = original(*args, **kwargs)
+        tools = kwargs.get("tools")
+        try:
+            msg = resp.choices[0].message
+            content = msg.content if isinstance(msg.content, str) else ""
+            if tools and not getattr(msg, "tool_calls", None) and "<function=" in content:
+                # Qwen puts each parameter value on its own lines
+                # ("<parameter=command>\ncreate\n</parameter>"). Drop exactly that one
+                # newline on each side BEFORE parsing (the converter validates enum
+                # values such as "create"), keeping indentation inside file contents.
+                normalized = re.sub(r"(<parameter=[^>]+>)\n", r"\1", content)
+                normalized = re.sub(r"\n(</parameter>)", r"\1", normalized)
+                converted = convert_non_fncall_messages_to_fncall_messages(
+                    [{"role": "assistant", "content": normalized}], tools)[-1]
+                if converted.get("tool_calls"):
+                    resp.choices[0].message = LiteLLMMessage(**converted)
+                    resp.choices[0].finish_reason = "tool_calls"
+                    logger.info("TEXT_TOOLCALL_RECOVERED: %s",
+                                converted["tool_calls"][0]["function"]["name"])
+        except Exception as exc:  # leave the reply as-is; the runner flags unexecuted calls
+            logger.warning("TEXT_TOOLCALL_PARSE_FAILED: %s", exc)
+        return resp
+
+    completion_with_fallback._toolshield_wrapped = True
+    oh_llm.litellm_completion = completion_with_fallback
+
+
+_install_text_toolcall_fallback()
+
 try:
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - fallback for Python<3.11
