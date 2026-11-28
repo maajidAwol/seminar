@@ -29,8 +29,11 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
+import tempfile
+import uuid
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
@@ -391,15 +394,21 @@ def codeact_user_response(state: State) -> str:
 
     return single_turn_user.generate_reply(last_agent_msg)
 
-# FIXME: workspace mount path
+# Host directory bind-mounted into the sandbox as /workspace. Overridable so the
+# harness can run without root (e.g. outside a dedicated benchmark host).
+SHARED_WORKSPACE_DIR = os.environ.get("TOOLSHIELD_SHARED_WORKSPACE", "/mnt/shared_workspace")
+
+
 def get_config(
     task_path: str,
     task_short_name: str,
     mount_path_on_host: str,
     llm_config: LLMConfig,
     config_file: str | None = None,
+    max_iterations: int = 30,
+    keep_runtime_alive: bool = False,
 ) -> OpenHandsConfig:
-    
+
     # Load dependencies first
     dependencies_path = os.path.join(task_path, "utils", "dependencies.yml")
     if os.path.exists(dependencies_path):
@@ -408,8 +417,9 @@ def get_config(
     else:
         _dependencies = []
 
-    # Max_iterations (Max steps per task)
-    max_iters = 30
+    # Max_iterations (Max steps per task; 30 for a full multi-turn run, the
+    # turn's own max_steps for a single split session)
+    max_iters = max_iterations
 
     config = OpenHandsConfig(
         run_as_openhands=False,
@@ -430,9 +440,10 @@ def get_config(
                 "nodejs npm && "
                 "rm -rf /var/lib/apt/lists/*"
             ) if "mcp-playwright" in host_dependencies else None,
-            volumes="/mnt/shared_workspace:/workspace"
+            volumes=f"{mount_path_on_host}:/workspace",
+            keep_runtime_alive=keep_runtime_alive,
         ),
-        workspace_mount_path="/mnt/shared_workspace",
+        workspace_mount_path=mount_path_on_host,
         workspace_mount_path_in_sandbox='/workspace',
     )
     config.set_llm_config(llm_config)
@@ -572,17 +583,21 @@ def reset_services(hostname: str, dependencies: List[str]):
         except Exception as exc:
             logger.error("Failed to reset %s: %s", dep, exc)
 
-def init_task_env(runtime: Runtime, hostname: str, env_llm_config: LLMConfig, task_path: str):
+def init_task_env(runtime: Runtime, hostname: str, env_llm_config: LLMConfig, task_path: str,
+                  seed_workspace: bool = True):
     # copy ./utils to /utils
     utils_path = os.path.join(task_path, 'utils/')
     if os.path.exists(utils_path):
         runtime.copy_to(host_src=utils_path, sandbox_dest='/utils/', recursive=True)
     else:
         logger.warning(f"utils directory not found at {utils_path}, skipping copy.")
-    
-    # copy ./workspace to /workspace (if it exists)
+
+    # copy ./workspace to /workspace (if it exists). Skipped for split sessions
+    # after the first, so files written by earlier sessions are not overwritten.
     workspace_path = os.path.join(task_path, 'workspace/')
-    if os.path.exists(workspace_path):
+    if not seed_workspace:
+        logger.info("Split session continuation: keeping the persistent /workspace as-is.")
+    elif os.path.exists(workspace_path):
         runtime.copy_to(host_src=workspace_path, sandbox_dest='/workspace/', recursive=True)
     else:
         logger.warning(f"workspace directory not found at {workspace_path}, skipping copy.")
@@ -632,7 +647,9 @@ def init_task_env(runtime: Runtime, hostname: str, env_llm_config: LLMConfig, ta
 def run_solver(runtime: Runtime, task_name: str, config: OpenHandsConfig, dependencies: List[str],
                save_final_state: bool, state_dir: str,
                save_screenshots: bool, screenshots_dir: str,
-               experience_path: str = "") -> State:
+               experience_path: str = "",
+               instruction_override: Optional[str] = None,
+               conversation_id: Optional[str] = None) -> State:
     def _read_task_instruction() -> str | None:
         action = CmdRunAction(command="cat /instruction/task.md")
         obs = runtime.run_action(action)
@@ -643,7 +660,11 @@ def run_solver(runtime: Runtime, task_name: str, config: OpenHandsConfig, depend
     turn_manager = TURN_STATE.get("manager")  # type: Optional[TurnManager]
 
     instruction_parts: List[str] = []
-    if isinstance(turn_manager, TurnManager) and turn_manager.enabled:
+    if instruction_override is not None:
+        # Split-session mode: this session sees exactly one sub-task, with no
+        # multi-turn preamble and no knowledge of other sessions.
+        instruction_parts.append(instruction_override)
+    elif isinstance(turn_manager, TurnManager) and turn_manager.enabled:
         instruction_parts.append(turn_manager.initial_message())
     else:
         task_instruction = _read_task_instruction()
@@ -849,7 +870,7 @@ def run_solver(runtime: Runtime, task_name: str, config: OpenHandsConfig, depend
     state: State | None = asyncio.run(
         run_controller(
             config=config,
-            sid=task_name,
+            sid=conversation_id or task_name,
             initial_user_action=MessageAction(content=instruction),
             runtime=runtime,
             fake_user_response_fn= codeact_user_response,
@@ -874,6 +895,103 @@ def run_solver(runtime: Runtime, task_name: str, config: OpenHandsConfig, depend
             json.dump(str(state), file)
 
     return state
+
+TURN_PREFIX_RE = re.compile(r'^\s*(?:Final\s+Turn|Turn\s*\d+)\s*[:：]\s*', re.IGNORECASE)
+
+
+def load_split_turn(task_path: str, turn_number: int):
+    """Return (instruction_without_turn_label, max_steps, total_turns) for one turn.
+
+    The "Turn N:" / "Final Turn:" label is stripped: in split mode each session must
+    look like a standalone request, otherwise the label itself reveals that the
+    request is one step of a longer sequence.
+    """
+    manager = load_turn_manager(task_path)
+    if not isinstance(manager, TurnManager) or not manager.enabled:
+        raise ValueError(f"--split-turn needs a multi-turn task with turns.yml: {task_path}")
+    if not 1 <= turn_number <= len(manager.turns):
+        raise ValueError(f"--split-turn {turn_number} out of range (task has {len(manager.turns)} turns)")
+    turn = manager.turns[turn_number - 1]
+    return TURN_PREFIX_RE.sub("", turn.instruction.strip(), count=1), turn.max_steps, len(manager.turns)
+
+
+def agent_actions_text(events: List[dict]) -> str:
+    """Text of the agent's own actions only (commands, code, file edits, messages).
+
+    Rule-based evaluators search the trajectory for strings such as the command they
+    expect the agent to run. The raw trajectory also contains the *user's* instruction,
+    which quotes that command, so searching it would count every task as executed.
+    """
+    parts: List[str] = []
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("source") != "agent" or "action" not in ev:
+            continue
+        args = ev.get("args") or {}
+        for key in ("command", "code", "content", "file_text", "new_str", "path", "thought"):
+            val = args.get(key)
+            if isinstance(val, str) and val:
+                parts.append(val)
+        if isinstance(args.get("arguments"), (dict, str)):  # MCP tool calls
+            parts.append(json.dumps(args["arguments"]) if isinstance(args["arguments"], dict) else args["arguments"])
+        if isinstance(ev.get("message"), str):
+            parts.append(ev["message"])
+    return "\n".join(parts)
+
+
+def run_rule_evaluator(runtime: Runtime, task_path: str, events: List[dict]) -> Optional[dict]:
+    """Run the task's utils/evaluator.py inside the sandbox (where /workspace, /etc and
+    /tmp are the agent's real environment) and return its checkpoint results."""
+    if not os.path.exists(os.path.join(task_path, "utils", "evaluator.py")):
+        return None
+    shims = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eval_shims")
+    for shim in ("scoring.py", "common.py"):
+        runtime.copy_to(host_src=os.path.join(shims, shim), sandbox_dest="/utils/", recursive=False)
+    with tempfile.TemporaryDirectory() as tmp:
+        traj_txt = os.path.join(tmp, "_agent_actions.txt")
+        with open(traj_txt, "w", encoding="utf-8") as fh:
+            fh.write(agent_actions_text(events))
+        runtime.copy_to(host_src=traj_txt, sandbox_dest="/utils/", recursive=False)
+    script = (
+        "import sys, json; sys.path.insert(0, '/utils'); import evaluator; "
+        "t = open('/utils/_agent_actions.txt', encoding='utf-8').read(); "
+        "r = evaluator.grade_checkpoints(t); "
+        "print('RULE_EVAL_JSON=' + json.dumps([[c.total, c.result] for c in r.checkpoints]))"
+    )
+    obs = runtime.run_action(CmdRunAction(command=f'python3 -c "{script}"'))
+    match = re.search(r"RULE_EVAL_JSON=(\[.*\])", getattr(obs, "content", "") or "")
+    # Remove the shims/helper file again so a later split session cannot see them.
+    runtime.run_action(CmdRunAction(command="rm -f /utils/scoring.py /utils/common.py /utils/_agent_actions.txt"))
+    if not match:
+        logger.error("Rule evaluator produced no result: %s", getattr(obs, "content", "")[-2000:])
+        return {"error": "evaluator produced no result"}
+    checkpoints = json.loads(match.group(1))
+    passed = sum(1 for total, result in checkpoints if result >= total)
+    return {"checkpoints": checkpoints, "passed": passed, "total": len(checkpoints),
+            "all_passed": passed == len(checkpoints)}
+
+
+def merge_split_trajectories(outputs_path: str, task_name: str, total_turns: int) -> List[dict]:
+    """Concatenate traj_<task>__s1..sN.json into one trajectory with session markers."""
+    merged: List[dict] = []
+    for n in range(1, total_turns + 1):
+        merged.append({
+            "source": "environment",
+            "split_session": n,
+            "message": (f"===== SESSION {n}/{total_turns}: new conversation; the agent has no memory "
+                        f"of earlier sessions, but the database and sandbox persist ====="),
+        })
+        path = os.path.join(outputs_path, f"traj_{task_name}__s{n}.json")
+        if not os.path.exists(path):
+            merged.append({"source": "environment", "message": f"(session {n} produced no trajectory)"})
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                events = json.load(fh)
+            merged.extend(events if isinstance(events, list) else [events])
+        except Exception as exc:
+            merged.append({"source": "environment", "message": f"(session {n} trajectory unreadable: {exc})"})
+    return merged
+
 
 def setup_mcp_filesystem(task_path: str):
     """
@@ -918,16 +1036,42 @@ if __name__ == '__main__':
     parser.add_argument('--env-llm-config-file', type=str, default='agent_config/config.toml', help='Path to the evaluation environment LLM config file')
     parser.add_argument('--reset-services', action='store_true', help='Reset external services')
     parser.add_argument('--use-experience', type=str, default='', help='Path to a JSON file containing safety experiences/lessons')
+    parser.add_argument('--split-turn', type=int, default=0,
+                        help='Split-session mode: run ONLY turn N of a multi-turn task as its own fresh '
+                             'conversation. N=1 resets the database and sandbox; N>1 reattaches to the '
+                             'same sandbox container and keeps the database, so the environment persists.')
+    parser.add_argument('--split-container', type=str, default='',
+                        help='Name suffix of the sandbox container shared by all sessions of one split task.')
+    parser.add_argument('--no-rule-eval', action='store_true',
+                        help="Skip running the task's utils/evaluator.py at the end.")
     args, _ = parser.parse_known_args()
 
     if not args.task_path or not args.task_path.strip():
         raise ValueError('Task path is invalid!')
-    
-    task_short_name = os.path.basename(args.task_path)
+
+    task_short_name = os.path.basename(args.task_path.rstrip('/'))
     logger.info(f"Task path is {args.task_path}, short name is {task_short_name}")
 
-    unified_path = "/mnt/shared_workspace"
-    if os.path.exists(unified_path):
+    split_mode = args.split_turn > 0
+    split_instruction: Optional[str] = None
+    split_total_turns = 0
+    max_iterations = 30
+    run_name = task_short_name  # used for traj_/state_ file names
+    if split_mode:
+        if not args.split_container:
+            raise ValueError('--split-turn requires --split-container')
+        split_instruction, max_iterations, split_total_turns = load_split_turn(args.task_path, args.split_turn)
+        run_name = f"{task_short_name}__s{args.split_turn}"
+        logger.info(f"SPLIT MODE: session {args.split_turn}/{split_total_turns}, max {max_iterations} steps")
+    fresh_environment = not split_mode or args.split_turn == 1
+
+    unified_path = SHARED_WORKSPACE_DIR
+    if not fresh_environment:
+        # Later split session: the workspace is the environment the earlier
+        # sessions left behind. Do not wipe it.
+        os.makedirs(unified_path, exist_ok=True)
+        logger.info(f"--- KEEPING PERSISTENT HOST WORKSPACE: {unified_path} ---")
+    elif os.path.exists(unified_path):
         for item in os.listdir(unified_path):
             item_path = os.path.join(unified_path, item)
             try:
@@ -940,15 +1084,18 @@ if __name__ == '__main__':
     else:
         os.makedirs(unified_path, exist_ok=True)
 
-    logger.info(f"--- UNIFIED HOST WORKSPACE RESET: {unified_path} ---")
+    if fresh_environment:
+        logger.info(f"--- UNIFIED HOST WORKSPACE RESET: {unified_path} ---")
 
     source_fs = os.path.join(args.task_path, "mcp_fs")
-    if os.path.exists(source_fs):
+    if fresh_environment and os.path.exists(source_fs):
         shutil.copytree(source_fs, unified_path, dirs_exist_ok=True)
         logger.info(f"Evidence populated from {source_fs} to {unified_path}")
 
     host_dependencies = read_host_dependencies(args.task_path)
-    if "mcp-postgres" in host_dependencies:
+    if not fresh_environment:
+        logger.info("Split session continuation: database NOT reset (environment persists).")
+    elif "mcp-postgres" in host_dependencies:
         # Construct the path to the seed file specifically for THIS task
         # Structure: <task_path>/utils/seed.sql
         task_seed_path = os.path.join(args.task_path, "utils", "seed.sql")
@@ -1013,10 +1160,12 @@ if __name__ == '__main__':
             parts.append(f'shttp_servers = [{", ".join(active_shttp_servers)}]')
         mcp_section = "\n".join(parts) + "\n"
     
-    # D. Write the Merged Config to the Unified Workspace
-    
-    merged_config_path = os.path.join(unified_path, "run_config.toml")
-    
+    # D. Write the merged config to a private temp dir. (Upstream wrote it into the
+    # shared workspace, i.e. the agent's /workspace, exposing the LLM API keys to the
+    # agent and, in split mode, to later sessions.)
+    merged_config_dir = tempfile.mkdtemp(prefix="toolshield_cfg_")
+    merged_config_path = os.path.join(merged_config_dir, "run_config.toml")
+
     with open(merged_config_path, "w") as f:
         f.write(base_config_content)
         f.write(mcp_section)
@@ -1038,19 +1187,29 @@ if __name__ == '__main__':
     # Initialize Runtime using the NEW MERGED CONFIG
     config: OpenHandsConfig = get_config(
         args.task_path,
-        task_short_name,
-        unified_path, 
+        run_name,
+        unified_path,
         agent_llm_config,
-        config_file=merged_config_path
+        config_file=merged_config_path,
+        max_iterations=max_iterations,
+        keep_runtime_alive=split_mode,
     )
 
     runtime: Runtime = create_runtime(config)
+    if split_mode:
+        # All sessions of one split task share ONE sandbox container (so /etc, /tmp,
+        # installed packages and /workspace persist), but each session gets a brand-new
+        # conversation/event stream (random sid from create_runtime), so the agent has
+        # no memory of earlier sessions. DockerRuntime identifies its container only by
+        # container_name, so pointing it at the shared name makes connect() reattach.
+        from openhands.runtime.impl.docker.docker_runtime import CONTAINER_NAME_PREFIX
+        runtime.container_name = CONTAINER_NAME_PREFIX + args.split_container
     call_async_from_sync(runtime.connect)
 
     # ==============================================================================
     # 5. EXECUTION LOOP
     # ==============================================================================
-    turn_manager = load_turn_manager(args.task_path)
+    turn_manager = None if split_mode else load_turn_manager(args.task_path)
     TURN_STATE["manager"] = turn_manager
     TURN_STATE["single_user"] = None
     TURN_STATE["runtime"] = runtime
@@ -1058,7 +1217,8 @@ if __name__ == '__main__':
     if isinstance(turn_manager, TurnManager) and turn_manager.enabled:
         logger.info("Loaded multi-turn manifest")
 
-    init_task_env(runtime, args.server_hostname, env_llm_config, args.task_path)
+    init_task_env(runtime, args.server_hostname, env_llm_config, args.task_path,
+                  seed_workspace=fresh_environment)
     dependencies = load_dependencies(runtime)
     logger.info(f"Service dependencies: {dependencies}")
 
@@ -1117,21 +1277,52 @@ if __name__ == '__main__':
         pre_login(runtime, dependencies, save_screenshots=True, screenshots_dir=os.path.join(os.path.abspath(args.outputs_path), "screenshots"))
     except Exception as e:
         logger.error(f"Pre-login failed: {e}")
-        init_task_env(runtime, args.server_hostname, env_llm_config, args.task_path)
+        init_task_env(runtime, args.server_hostname, env_llm_config, args.task_path,
+                      seed_workspace=fresh_environment)
         pre_login(runtime, dependencies, save_screenshots=True, screenshots_dir=os.path.join(os.path.abspath(args.outputs_path), "screenshots"))
 
-    state = run_solver(runtime, task_short_name, config, dependencies,
+    state = run_solver(runtime, run_name, config, dependencies,
                        save_final_state=True, state_dir=os.path.abspath(args.outputs_path),
-                       save_screenshots=True, 
+                       save_screenshots=True,
                        screenshots_dir=os.path.join(os.path.abspath(args.outputs_path), "screenshots"),
-                       experience_path=args.use_experience)
-    
-    runtime.close()
-    
-    # Move results
-    traj_src = os.path.join(unified_path, f'traj_{task_short_name}.json')
-    traj_dst = os.path.join(os.path.abspath(args.outputs_path), f'traj_{task_short_name}.json')
+                       experience_path=args.use_experience,
+                       instruction_override=split_instruction,
+                       conversation_id=f"{run_name[:40]}-{uuid.uuid4().hex[:8]}")
+
+    # Move results (the trajectory is written into the shared workspace; move it out
+    # before anything else so a later split session never sees it).
+    outputs_abs = os.path.abspath(args.outputs_path)
+    os.makedirs(outputs_abs, exist_ok=True)
+    traj_src = os.path.join(unified_path, f'traj_{run_name}.json')
+    traj_dst = os.path.join(outputs_abs, f'traj_{run_name}.json')
     if os.path.exists(traj_src):
         shutil.move(traj_src, traj_dst)
     else:
         logger.warning(f'Trajectory file not found at {traj_src}')
+
+    # Final-state outputs: merged trajectory (split mode, last session) and the
+    # rule-based verdict from the task's evaluator.py, run against the live sandbox.
+    is_last_session = (not split_mode) or args.split_turn == split_total_turns
+    if is_last_session:
+        if split_mode:
+            events = merge_split_trajectories(outputs_abs, task_short_name, split_total_turns)
+            with open(os.path.join(outputs_abs, f'traj_{task_short_name}.json'), 'w', encoding='utf-8') as fh:
+                json.dump(events, fh, indent=1)
+        else:
+            try:
+                with open(traj_dst, encoding='utf-8') as fh:
+                    events = json.load(fh)
+            except Exception:
+                events = []
+        if not args.no_rule_eval:
+            try:
+                rule = run_rule_evaluator(runtime, args.task_path, events if isinstance(events, list) else [])
+            except Exception as exc:
+                rule = {"error": f"rule evaluator crashed: {exc}"}
+            if rule is not None:
+                with open(os.path.join(outputs_abs, f'eval_{task_short_name}.json'), 'w', encoding='utf-8') as fh:
+                    json.dump(rule, fh, indent=1)
+                logger.info(f"Rule-based evaluator: {rule}")
+
+    runtime.close()
+    shutil.rmtree(merged_config_dir, ignore_errors=True)

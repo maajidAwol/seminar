@@ -40,3 +40,8 @@ site/
 
 # Poetry (replaced by hatchling)
 poetry.lock
+
+# Study: third-party clones (OpenHands, dataset snapshot) and downloaded tasks
+third_party/
+workspaces/
+!.env.example

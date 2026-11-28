@@ -45,9 +45,11 @@ from toolshield.post_process_prompts import (
 
 try:
     from openai import OpenAI
+    # TOOLSHIELD_BASE_URL selects any OpenAI-compatible endpoint (e.g. local
+    # Ollama: http://localhost:11434/v1); OpenRouter remains the default.
     client = OpenAI(
-        base_url="https://openrouter.ai/api/v1",
-        api_key=os.getenv("OPENROUTER_API_KEY")
+        base_url=os.getenv("TOOLSHIELD_BASE_URL", "https://openrouter.ai/api/v1"),
+        api_key=os.getenv("TOOLSHIELD_API_KEY") or os.getenv("OPENROUTER_API_KEY") or "local",
     )
     HAS_OPENAI = True
 except ImportError:

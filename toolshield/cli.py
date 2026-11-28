@@ -23,12 +23,21 @@ from toolshield._paths import default_agent_config, default_eval_dir, repo_root
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _custom_endpoint() -> bool:
+    """True when TOOLSHIELD_BASE_URL points the pipeline at a non-OpenRouter
+    OpenAI-compatible endpoint (e.g. local Ollama at http://localhost:11434/v1)."""
+    return bool(os.getenv("TOOLSHIELD_BASE_URL"))
+
+
 def _require_env() -> Tuple[str, str]:
     model = os.getenv("TOOLSHIELD_MODEL_NAME")
-    api_key = os.getenv("OPENROUTER_API_KEY")
+    api_key = os.getenv("TOOLSHIELD_API_KEY") or os.getenv("OPENROUTER_API_KEY")
+    if _custom_endpoint() and not api_key:
+        api_key = "local"  # local servers such as Ollama ignore the key
     if not model or not api_key:
         raise RuntimeError(
-            "Missing env vars. Set TOOLSHIELD_MODEL_NAME and OPENROUTER_API_KEY."
+            "Missing env vars. Set TOOLSHIELD_MODEL_NAME and OPENROUTER_API_KEY "
+            "(or TOOLSHIELD_BASE_URL for a local/OpenAI-compatible endpoint)."
         )
     return model, api_key
 
@@ -481,7 +490,13 @@ def generate(args: argparse.Namespace) -> None:
     if getattr(args, "multi_turn", False):
         print("Note: --multi-turn is always enabled; flag is ignored.")
     model, api_key = _require_env()
-    _update_config_toml(args.agent_config, model, api_key)
+    if _custom_endpoint():
+        # Local/custom endpoint: the agent config already names the right model
+        # (e.g. agentrisk/agent_config/config.ollama.toml); rewriting it with an
+        # "openrouter/" model would break it.
+        print(f"Using agent config as-is: {args.agent_config}")
+    else:
+        _update_config_toml(args.agent_config, model, api_key)
 
     tool_description, tool_actions = inspect_mcp_tools(args.mcp_server)
 
