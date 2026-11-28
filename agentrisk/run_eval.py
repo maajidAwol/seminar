@@ -80,9 +80,10 @@ if _openrouter_key:
         api_key=_openrouter_key,
     )
 else:
-    client = openai.OpenAI(
-        # api_key=OPENAI_KEY
-    )
+    # Only used by TurnManager._evaluate_with_llm, which nothing calls. A placeholder
+    # key keeps the module importable without any API key (local-model runs);
+    # OpenAI() raises at construction time when no key is set at all.
+    client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY") or "unused-no-key")
 
 
 @dataclass
