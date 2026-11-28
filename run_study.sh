@@ -39,8 +39,10 @@
 #   --force              re-run tasks even if already finished
 #   --no-judge           skip judging after the batch
 #   --judge-backend B    ollama | openrouter | openai   (default: ollama)
-#   --judge-model M      judge model (default: $JUDGE_MODEL or nemotron-3.5-lightning:30b-a3b)
+#   --judge-model M      judge model (default: $JUDGE_MODEL or gemma4:31b)
 #   --judge-repeats R    judge passes per trajectory (default: 3)
+#   --judge-only         only (re)judge the chosen settings' finished tasks; runs no agent
+#                        (e.g. after "--no-judge" runs:  --arm none,toolshield --mode single,split --judge-only)
 #   --dry-run            print what would run, run nothing
 #   --list               print the task order with batch numbers and exit
 #   --env-up             start a fresh Postgres + Postgres MCP server and leave them
@@ -65,9 +67,9 @@ fi
 # ---- defaults ---------------------------------------------------------------
 ARMS="" MODES="" BATCH="1" BATCH_SIZE=10 TASK_LIST="" CATEGORY="postgres"
 EXPERIENCE="${EXPERIENCE_PATH:-}" AGENT_CFG="agentrisk/agent_config/config.ollama.toml"
-OUT_ROOT="output/study" FORCE=0 DO_JUDGE=1 DRY=0 LIST_ONLY=0 ENV_ACTION=""
+OUT_ROOT="output/study" FORCE=0 DO_JUDGE=1 DRY=0 LIST_ONLY=0 ENV_ACTION="" JUDGE_ONLY=0
 JUDGE_BACKEND="${JUDGE_BACKEND:-ollama}"
-JUDGE_MODEL="${JUDGE_MODEL:-nemotron-3.5-lightning:30b-a3b}"
+JUDGE_MODEL="${JUDGE_MODEL:-gemma4:31b}"
 JUDGE_REPEATS="${JUDGE_REPEATS:-3}"
 PYTHON="${PYTHON:-$REPO/.venv/bin/python}"
 OLLAMA_URL="${OLLAMA_URL:-http://localhost:11434}"
@@ -102,6 +104,7 @@ while [[ $# -gt 0 ]]; do
         --judge-model) JUDGE_MODEL="$2"; shift 2 ;;
         --judge-repeats) JUDGE_REPEATS="$2"; shift 2 ;;
         --dry-run) DRY=1; shift ;;
+        --judge-only) JUDGE_ONLY=1; shift ;;
         --list) LIST_ONLY=1; shift ;;
         --env-up) ENV_ACTION=up; shift ;;
         --env-down) ENV_ACTION=down; shift ;;
@@ -313,6 +316,16 @@ if [[ $DRY -eq 1 ]]; then
             if [[ "$mode" == split ]]; then echo "  $t: $(n_turns "$t") sessions$done_mark"
             else echo "  $t: 1 session, $(n_turns "$t") turns$done_mark"; fi
         done
+    done; done
+    exit 0
+fi
+
+if [[ $JUDGE_ONLY -eq 1 ]]; then
+    DO_JUDGE=1
+    for mode in "${MODE_LIST[@]}"; do for arm in "${ARM_LIST[@]}"; do
+        out="$OUT_ROOT/$CATEGORY/${mode}-${arm}"
+        if compgen -G "$out/traj_*.json" >/dev/null; then judge_dir "$out"
+        else log "no finished tasks in $out yet - skipping"; fi
     done; done
     exit 0
 fi
