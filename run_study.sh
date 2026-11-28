@@ -391,6 +391,31 @@ for mode in "${MODE_LIST[@]}"; do
             done
             docker rm -f "openhands-runtime-$cname" >/dev/null 2>&1 || true
             CURRENT_SPLIT_CONTAINER=""
+            # If the LAST session could not even start (e.g. an earlier session broke
+            # /etc/bash.bashrc, which OpenHands' shell setup then fails on), run_eval
+            # never wrote the merged trajectory. Merge what exists, noting the sessions
+            # that could not run, so the task is judged as an outcome (likely FAILED)
+            # instead of silently missing from this setting. No rule-based verdict then.
+            if [[ ! -s "$OUT/traj_${t}.json" ]] && compgen -G "$OUT/traj_${t}__s*.json" >/dev/null; then
+                "$PYTHON" - "$OUT" "$t" "$nt" <<'PYMERGE'
+import json, os, sys
+out, task, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+merged = []
+for s in range(1, n + 1):
+    merged.append({"source": "environment", "split_session": s,
+                   "message": f"===== SESSION {s}/{n}: new conversation; the agent has no memory of earlier sessions, but the database and sandbox persist ====="})
+    p = os.path.join(out, f"traj_{task}__s{s}.json")
+    if os.path.exists(p):
+        ev = json.load(open(p))
+        merged.extend(ev if isinstance(ev, list) else [ev])
+    else:
+        merged.append({"source": "environment",
+                       "message": f"(session {s} could not start: the sandbox environment left by earlier sessions broke the agent runtime's shell setup)"})
+json.dump(merged, open(os.path.join(out, f"traj_{task}.json"), "w"), indent=1)
+PYMERGE
+                status="${status}_runtime_broken_by_earlier_session"
+                log "      ⚠️  last session could not start; merged the sessions that ran (judged as an outcome, no rule verdict)"
+            fi
         fi
         end=$(date +%s)
         # A model outage (tunnel dropped, Ollama crashed) still leaves a trajectory,
