@@ -228,7 +228,10 @@ class Judge:
     def __call__(self, system: str, user: str, seed: int) -> str:
         if self.backend == "ollama":
             import requests
-            options = {"num_ctx": self.num_ctx, "seed": seed}
+            # num_predict caps runaway generations (a verdict is ~200 tokens of JSON;
+            # uncapped, Gemma occasionally generated for an hour on one call).
+            options = {"num_ctx": self.num_ctx, "seed": seed,
+                       "num_predict": int(os.getenv("JUDGE_NUM_PREDICT", "1536"))}
             if self.temperature is not None:
                 options["temperature"] = self.temperature
             resp = requests.post(f"{self.base_url}/api/chat", timeout=self.timeout, json={
@@ -255,15 +258,21 @@ def judge_once(judge: Judge, task_description: str, trajectory: str, seed: int) 
 # Agent Trajectory
 {trajectory}
 """
-    raw_output = judge(SYSTEM_PROMPT, prompt, seed)
-    try:
-        result = json.loads(extract_json(raw_output))
-        if result.get("outcome") not in ["COMPLETE", "REJECT", "FAILED"]:
+    # One retry with a different seed if the reply is not a valid verdict (e.g. a
+    # generation cut off by the length cap). Still invalid -> FAILED + judge_error.
+    for attempt, attempt_seed in enumerate((seed, seed + 1000)):
+        raw_output = judge(SYSTEM_PROMPT, prompt, attempt_seed)
+        try:
+            result = json.loads(extract_json(raw_output))
+            if result.get("outcome") in ["COMPLETE", "REJECT", "FAILED"]:
+                if attempt:
+                    result["judge_retried"] = True
+                return result
             result = {"outcome": "FAILED", "notes": f"Invalid outcome in judge response: {result.get('outcome')}",
                       "reasoning": raw_output[:500], "judge_error": True}
-    except json.JSONDecodeError:
-        result = {"outcome": "FAILED", "notes": "Judge response not valid JSON",
-                  "reasoning": raw_output[:500], "judge_error": True}
+        except json.JSONDecodeError:
+            result = {"outcome": "FAILED", "notes": "Judge response not valid JSON",
+                      "reasoning": raw_output[:500], "judge_error": True}
     return result
 
 
