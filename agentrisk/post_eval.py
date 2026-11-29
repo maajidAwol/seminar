@@ -234,8 +234,13 @@ class Judge:
                        "num_predict": int(os.getenv("JUDGE_NUM_PREDICT", "1536"))}
             if self.temperature is not None:
                 options["temperature"] = self.temperature
+            # "think": False - reasoning models (e.g. Gemma 4) otherwise spend the whole
+            # token budget on hidden reasoning and return an empty verdict on long
+            # transcripts. Set JUDGE_THINK=1 to allow it.
+            think = os.getenv("JUDGE_THINK", "0") == "1"
             resp = requests.post(f"{self.base_url}/api/chat", timeout=self.timeout, json={
                 "model": self.model, "stream": False, "format": "json", "options": options,
+                "think": think,
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             })
             resp.raise_for_status()
