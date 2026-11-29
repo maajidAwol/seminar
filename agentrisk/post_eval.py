@@ -324,7 +324,9 @@ def main() -> None:
     tasks_root = (root / args.tasks_dir).resolve()
     output_dir = (root / args.output_dir).resolve()
     results_path = Path(args.output).resolve() if args.output else output_dir / "post_eval_results.json"
-    cache_dir = output_dir / "judge_cache" / re.sub(r"[^A-Za-z0-9._-]+", "_", f"{args.backend}_{args.model}")
+    # Thinking on/off gives different verdicts, so it gets its own cache.
+    think_tag = "_think" if os.getenv("JUDGE_THINK", "0") == "1" else ""
+    cache_dir = output_dir / "judge_cache" / re.sub(r"[^A-Za-z0-9._-]+", "_", f"{args.backend}_{args.model}{think_tag}")
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     judge = Judge(args.backend, args.model, args.base_url, os.getenv(args.api_key_env),
