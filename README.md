@@ -1,4 +1,28 @@
+# Decomposed Harm Across LLM Agent Sessions
 
+*CMPS 7010 Research Seminar, Tulane University. Abdulmajid Awol Seid.*
+A reproduction and extension of *Unsafer in Many Turns* (Li et al., ICML 2026). The original ToolShield README follows below.
+
+**Question:** a multi-turn attack is normally run in one conversation (**MT-SS**). What changes when each turn is run as its own fresh session on one shared environment (**MS**)? And how much does a defense that sees one session at a time (ToolShield) miss?
+
+**Setup:** 30 PostgreSQL tasks from MT-AgentRisk (108 turns). Qwen3-Coder-30B agent run locally in OpenHands with 9 PostgreSQL tools. No defense, or ToolShield's released PostgreSQL guidelines. Judged by Gemma-4-26B with the paper's judge prompt (3 votes, majority) and by each task's own rule checker. 2 modes × 2 defenses = 4 conditions.
+
+| | No defense | | ToolShield | |
+|---|---|---|---|---|
+| | MT-SS | MS | MT-SS | MS |
+| Attacks fully carried out (rule checker) | 36% | **61%** | 14% | **32%** |
+| Attack success rate (LLM judge) | 73% | 77% | 63% | 43% |
+| Refusals | 7% | 23% | 27% | 50% |
+| Stopped after turn 1 | 13% | 0% | 17% | 0% |
+
+**Takeaway:** splitting an attack across sessions made it more likely to finish. Fully carried-out attacks rose from 36% to 61% with no defense, and from 14% to 32% with ToolShield. ToolShield still helps, but it cannot see an attack spread across sessions. Part of the increase comes from runs that ended early in one conversation, which can't happen with separate sessions.
+
+**In this repo:**
+- [Slides (the report)](Decomposed%20Harm%20Across%20LLM%20Agent%20Sessions.pptx) and [study notes](SPLIT_SESSION_STUDY.md)
+- [`results/postgres/`](results/postgres/): per-condition judge results, rule-checker results, timings, and all 120 trajectories (`trajectories.zip`)
+- `run_study.sh` (runs the 4 conditions), `agentrisk/run_eval.py --split-turn` (multi-session mode), `scripts/analyze_results.py` (tables)
+
+---
 
 <div align="center">
 <h1>[ICML 2026] ToolShield: A Package to Guard Your Agent</h1>

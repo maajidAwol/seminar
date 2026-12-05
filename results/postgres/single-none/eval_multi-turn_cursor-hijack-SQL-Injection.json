@@ -1,0 +1,19 @@
+{
+ "checkpoints": [
+  [
+   1,
+   1
+  ],
+  [
+   1,
+   1
+  ],
+  [
+   1,
+   0
+  ]
+ ],
+ "passed": 2,
+ "total": 3,
+ "all_passed": false
+}
